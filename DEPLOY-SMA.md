@@ -64,6 +64,13 @@ Fixed `APP_KEY` in the CLI/compose so encrypted values survive resets/rebuilds.
 - Seed: `database/Seeders/TesterEnvSeeder.php` (idempotent,
   `firstOrCreate`/`updateOrCreate` by natural keys). Theme: *PixelForge
   Hosting*, a small game-hosting company (Minecraft + Node.js) across two regions.
+- Post-seed hardening (`tester-env seed`): `permission:cache-reset` (deploy-phase
+  CLI reads can strand a stale `spatie.permission.cache` built from a pre-seed
+  database; `getAllPermissions()`/`isAdmin()` read that cache) followed by a
+  readiness gate asserting the admin nav decision inputs (admin exists,
+  `isRootAdmin`, `can('viewList role')`, 2 roles, admin pivot present). A gate
+  failure aborts `seed` non-zero so the run is retried as a deploy error instead
+  of burning an agent episode on an unauthorized admin session.
 - Seed manifest: `scenarios/pelican-panel/seed.manifest.json` in the corpus.
 - Seeded state: 5 users (2 root admins), 2 nodes (EU Central, US East) with
   6 allocations, 2 eggs (Minecraft Java, Node.js App) with variables,

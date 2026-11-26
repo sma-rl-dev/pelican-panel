@@ -122,7 +122,23 @@ cmd_seed() {
   log "running deterministic baseline seed (TesterEnvSeeder)"
   docker exec "$cid" php artisan db:seed --class='Database\Seeders\TesterEnvSeeder' --force
   log "seed complete"
+  # Deploy-phase CLI reads (migrate, p:user:make) can strand a stale
+  # spatie.permission.cache built from a pre-seed database. Root-admin
+  # checks read the DB directly, but getAllPermissions() (used by
+  # isAdmin()/canAccessPanel()) reads that cache, so flush it after seeding.
+  docker exec "$cid" php artisan permission:cache-reset
+  seed_readiness_gate
   seed_counts
+}
+
+seed_readiness_gate() {
+  local cid gate_out
+  cid=$(panel_container)
+  [ -n "$cid" ] || die "panel container not found in project ${PROJECT_NAME}"
+  log "post-seed readiness gate (admin role + nav authorization)"
+  gate_out=$(docker exec "$cid" php artisan tinker --execute="\$u = App\Models\User::where('email', '${ADMIN_EMAIL}')->first(); \$ok = \$u && \$u->isRootAdmin() && \$u->can('viewList role') && DB::table('roles')->count() === 2 && DB::table('model_has_roles')->where('model_id', \$u->id)->count() >= 1; echo (\$ok ? 'READINESS_OK' : 'READINESS_FAIL') . PHP_EOL;" 2>&1) || die "post-seed readiness gate failed to run: ${gate_out}"
+  echo "$gate_out" | grep -q '^READINESS_OK$' || die "post-seed readiness gate failed (admin nav authorization not established): ${gate_out}"
+  log "readiness gate passed"
 }
 
 seed_counts() {
