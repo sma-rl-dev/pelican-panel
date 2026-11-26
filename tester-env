@@ -1,0 +1,248 @@
+#!/usr/bin/env bash
+# tester-env CLI for pelican-panel (pelican/panel v1.0.0-rc.4).
+#
+# Single-container SQLite deployment from editable source via Dockerfile.dev
+# (self-contained; avoids the localhost:5000/base-php registry path used by
+# the production Dockerfile). No Wings daemon: panel-side flows only.
+#
+# Install bypass (no web wizard): APP_INSTALLED=true + artisan migrate on boot
+# (entrypoint does this) + non-interactive admin via p:user:make flags.
+# Reset = compose down -v (drops pelican-panel-data + logs volumes).
+#
+# All commands accept --run-id <id> and --port <port> because scripts/rl-env
+# invokes them that way. RUN_ID scopes containers/volumes only (via the
+# compose project name); IMAGE_TAG scopes the image.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.tester-env.yml"
+
+RUN_ID="${RUN_ID:-}"
+PORT="${PORT:-8280}"
+# IMAGE_TAG is set by scripts/rl-env to a content-addressed tag so identical
+# (baseline, patch-set) combos share an image. Manual invocations get :dev.
+IMAGE_NAME="${IMAGE_TAG:-tester-env-pelican-panel:dev}"
+
+SUFFIX=""
+[ -n "$RUN_ID" ] && SUFFIX="-$RUN_ID"
+PROJECT_NAME="tester-env-pelican-panel${SUFFIX}"
+PANEL_CONTAINER="tester-env-pelican-panel-panel-1${SUFFIX}"
+
+# Browser-visible origin contract: scripts/rl-env exports
+# TESTER_ENV_BROWSER_ORIGIN (bridge gateway + port) so APP_URL matches the
+# origin the runner's browser actually uses. Manual runs fall back to localhost.
+APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+LOCAL_URL="http://127.0.0.1:${PORT}"
+
+# Fixed deterministic key so encrypted values survive resets/rebuilds.
+APP_KEY="${APP_KEY:-base64:7ftHRHb9YJqB/NADiGTKp5GvJ/GxAsO2IkiMAZCzr1c=}"
+
+ADMIN_EMAIL="${PELICAN_ADMIN_EMAIL:-admin@example.com}"
+ADMIN_USER="${PELICAN_ADMIN_USERNAME:-admin}"
+ADMIN_PASSWORD="${PELICAN_ADMIN_PASSWORD:-Tester-env-Password-123}"
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+
+refresh_names() {
+  SUFFIX=""
+  [ -n "$RUN_ID" ] && SUFFIX="-$RUN_ID"
+  PROJECT_NAME="tester-env-pelican-panel${SUFFIX}"
+  APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+  LOCAL_URL="http://127.0.0.1:${PORT}"
+  if [ -n "${IMAGE_TAG:-}" ]; then IMAGE_NAME="$IMAGE_TAG"; fi
+}
+
+panel_container() {
+  docker ps -q -f "name=${PROJECT_NAME}[_-]panel" | head -n1
+}
+
+compose() {
+  IMAGE_TAG="$IMAGE_NAME" \
+  IMAGE_NAME="$IMAGE_NAME" \
+  PORT="$PORT" \
+  APP_URL="$APP_URL" \
+  APP_KEY="$APP_KEY" \
+    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --project-directory "$SCRIPT_DIR" "$@"
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+}
+
+wait_for_http() {
+  local deadline=$((SECONDS + 240)) status
+  log "waiting for panel on ${LOCAL_URL}"
+  while [ $SECONDS -lt $deadline ]; do
+    status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$LOCAL_URL/" 2>/dev/null || true)
+    if [ "$status" = "200" ] || [ "$status" = "302" ]; then
+      log "panel: UP (HTTP ${status})"
+      return 0
+    fi
+    sleep 3
+  done
+  compose logs --tail 80 panel 2>&1 || true
+  die "panel did not answer within 240s"
+}
+
+ensure_admin() {
+  local cid exists
+  cid=$(panel_container)
+  [ -n "$cid" ] || die "panel container not found in project ${PROJECT_NAME}"
+  exists=$(docker exec "$cid" php artisan tinker \
+    --execute="echo App\Models\User::where('email', '${ADMIN_EMAIL}')->exists() ? 'yes' : 'no';" 2>/dev/null | tr -d '\r\n ' | tail -c 3 || true)
+  if [ "$exists" = "yes" ]; then
+    log "admin ${ADMIN_EMAIL} already exists"
+    return 0
+  fi
+  log "creating admin ${ADMIN_EMAIL} via p:user:make"
+  docker exec "$cid" php artisan p:user:make \
+    --email="$ADMIN_EMAIL" --username="$ADMIN_USER" \
+    --password="$ADMIN_PASSWORD" --admin=1
+}
+
+cmd_deploy() {
+  need_docker
+  log "image ${IMAGE_NAME}"
+  log "compose project ${PROJECT_NAME}, port ${PORT}, browser origin ${APP_URL}"
+  compose up -d --build --remove-orphans
+  wait_for_http
+  # Entrypoint already migrates when APP_INSTALLED=true; repeat idempotently.
+  docker exec "$(panel_container)" php artisan migrate --force
+  ensure_admin
+  log "panel is up: ${APP_URL} (local ${LOCAL_URL})"
+  log "login: ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}"
+}
+
+cmd_seed() {
+  need_docker
+  wait_for_http
+  ensure_admin
+  cid=$(panel_container)
+  log "running deterministic baseline seed (TesterEnvSeeder)"
+  docker exec "$cid" php artisan db:seed --class='Database\Seeders\TesterEnvSeeder' --force
+  log "seed complete"
+  seed_counts
+}
+
+seed_counts() {
+  local cid
+  cid=$(panel_container)
+  [ -n "$cid" ] || die "panel container not found in project ${PROJECT_NAME}"
+  docker exec "$cid" php artisan tinker --execute="
+foreach (['users','nodes','allocations','eggs','servers','schedules','subusers','database_hosts','databases','roles'] as \$t) {
+  echo \$t . '=' . DB::table(\$t)->count() . PHP_EOL;
+}
+echo 'servers=' . implode(',', App\Models\Server::orderBy('name')->pluck('name')->toArray()) . PHP_EOL;
+echo 'nodes=' . implode(',', App\Models\Node::orderBy('name')->pluck('name')->toArray()) . PHP_EOL;
+" 2>/dev/null | grep -v "^$" || true
+}
+
+cmd_verify() {
+  need_docker
+  local status
+  status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$LOCAL_URL/" 2>/dev/null || true)
+  [ "$status" = "200" ] || [ "$status" = "302" ] || die "panel root returned HTTP ${status:-000}"
+  curl -sS --max-time 10 "$LOCAL_URL/" 2>/dev/null | grep -qiE 'pelican|laravel|login' \
+    || die "panel root does not look like the app"
+  log "verify OK: panel answers HTTP ${status} on ${LOCAL_URL}"
+  log "seed counts:"
+  seed_counts
+}
+
+cmd_status() {
+  need_docker
+  local cid
+  cid=$(panel_container || true)
+  if [ -n "$cid" ]; then
+    log "panel: $cid ($(docker inspect -f '{{.State.Status}}' "$cid"))"
+  else
+    log "panel: not running (project ${PROJECT_NAME})"
+  fi
+  compose ps 2>/dev/null || true
+  log "image: ${IMAGE_NAME}"
+  log "url: ${LOCAL_URL} (browser origin ${APP_URL})"
+  log "login: ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}"
+}
+
+cmd_stop() {
+  need_docker
+  compose down --remove-orphans
+}
+
+cmd_reset() {
+  need_docker
+  # Removes containers and the project-scoped volumes (sqlite + .env +
+  # storage + logs). The image is preserved: content-addressed tags are
+  # shared across runs; reclaim them with scripts/rl-env gc.
+  compose down -v --remove-orphans
+}
+
+cmd_logs() {
+  need_docker
+  local service="${1:-}"
+  if [ -n "$service" ]; then
+    compose logs -f --tail=200 "$service"
+  else
+    compose logs -f --tail=100
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: ./tester-env <command> [--run-id ID] [--port PORT] [service]
+
+Commands:
+  deploy   Build from Dockerfile.dev, start panel, migrate, create admin.
+  reset    Remove containers and project volumes (image preserved).
+  stop     Stop containers, preserving volumes.
+  seed     Ensure admin + run deterministic TesterEnvSeeder baseline.
+  verify   Assert the panel answers HTTP 200/302 with app content + counts.
+  status   Show container state, URL and credentials.
+  counts   Print seeded table counts and stable names.
+  logs     Follow logs (default all services, or: panel).
+  help     This message.
+
+Environment:
+  IMAGE_TAG   Image name (default tester-env-pelican-panel:dev; scripts/rl-env
+              sets a content-addressed tag)
+  RUN_ID      Scopes containers/volumes only (via compose project name)
+  PORT        Host port (default 8280)
+  TESTER_ENV_BROWSER_ORIGIN  APP_URL origin (default http://localhost:PORT)
+  PELICAN_ADMIN_EMAIL / PELICAN_ADMIN_USERNAME / PELICAN_ADMIN_PASSWORD
+EOF
+}
+
+main() {
+  local command=""
+  local positional=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) RUN_ID="${2:-}"; shift 2 ;;
+      --run-id=*) RUN_ID="${1#*=}"; shift ;;
+      --port) PORT="${2:-}"; shift 2 ;;
+      --port=*) PORT="${1#*=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  command="${positional[0]:-help}"
+  set -- "${positional[@]:1}"
+
+  refresh_names
+
+  case "$command" in
+    deploy) cmd_deploy ;;
+    reset) cmd_reset ;;
+    stop) cmd_stop ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    status) cmd_status ;;
+    counts) seed_counts ;;
+    logs) cmd_logs "${1:-}" ;;
+    help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

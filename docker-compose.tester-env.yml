@@ -1,0 +1,28 @@
+services:
+  panel:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+    image: ${IMAGE_NAME:-tester-env-pelican-panel:dev}
+    ports:
+      - "${PORT:-8280}:80"
+    volumes:
+      - pelican-panel-data:/pelican-data
+      - pelican-panel-logs:/var/www/html/storage/logs
+    environment:
+      APP_URL: ${APP_URL:-http://localhost:8280}
+      APP_KEY: ${APP_KEY:-base64:7ftHRHb9YJqB/NADiGTKp5GvJ/GxAsO2IkiMAZCzr1c=}
+      APP_INSTALLED: "true"
+      APP_ENV: production
+      APP_DEBUG: "false"
+      DB_CONNECTION: sqlite
+      MAIL_DRIVER: log
+      # Serve plain HTTP on :80 internally; APP_URL stays the public origin.
+      BEHIND_PROXY: "true"
+      XDG_DATA_HOME: /pelican-data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  pelican-panel-data:
+  pelican-panel-logs:
