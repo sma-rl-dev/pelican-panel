@@ -122,12 +122,14 @@ cmd_seed() {
   log "running deterministic baseline seed (TesterEnvSeeder)"
   docker exec "$cid" php artisan db:seed --class='Database\Seeders\TesterEnvSeeder' --force
   log "seed complete"
-  # Deploy-phase CLI reads (migrate, p:user:make) can strand a stale
-  # spatie.permission.cache built from a pre-seed database. Root-admin
-  # checks read the DB directly, but getAllPermissions() (used by
-  # isAdmin()/canAccessPanel()) reads that cache, so flush it after seeding.
+  # Flush the permission cache after seeding: deploy-phase CLI boots (migrate,
+  # p:user:make, tinker probes) can warm spatie.permission.cache from a
+  # pre-seed database, and non-root permission checks read that cache. Root
+  # admins bypass it via Gate::before, but a stale cache still poisons every
+  # non-root check, so reset unconditionally.
   docker exec "$cid" php artisan permission:cache-reset
   seed_readiness_gate
+  seed_nav_probe
   seed_counts
 }
 
@@ -139,6 +141,35 @@ seed_readiness_gate() {
   gate_out=$(docker exec "$cid" php artisan tinker --execute="\$u = App\Models\User::where('email', '${ADMIN_EMAIL}')->first(); \$ok = \$u && \$u->isRootAdmin() && \$u->can('viewList role') && DB::table('roles')->count() === 2 && DB::table('model_has_roles')->where('model_id', \$u->id)->count() >= 1; echo (\$ok ? 'READINESS_OK' : 'READINESS_FAIL') . PHP_EOL;" 2>&1) || die "post-seed readiness gate failed to run: ${gate_out}"
   echo "$gate_out" | grep -q '^READINESS_OK$' || die "post-seed readiness gate failed (admin nav authorization not established): ${gate_out}"
   log "readiness gate passed"
+}
+
+seed_nav_probe() {
+  # Render GET /admin through the real HTTP kernel as the seeded admin and
+  # assert the User-group nav links are present. This exercises the exact
+  # stack a browser hits (cookies -> session -> auth -> Gate -> Filament nav
+  # render), so an empty-sidebar deploy fails here instead of burning an
+  # agent episode. tinker always exits 0, so pass/fail travels via marker.
+  local cid probe_out
+  cid=$(panel_container)
+  [ -n "$cid" ] || die "panel container not found in project ${PROJECT_NAME}"
+  log "post-seed nav probe (render /admin as admin over the HTTP kernel)"
+  probe_out=$(docker exec -i -u www-data -e PROBE_ADMIN_EMAIL="$ADMIN_EMAIL" "$cid" php artisan tinker <<'PHPEOF' 2>&1
+$u = App\Models\User::where('email', getenv('PROBE_ADMIN_EMAIL'))->first();
+if (!$u) { echo "NAV_PROBE_FAIL:no-such-user\n"; return; }
+$s = Illuminate\Support\Facades\Session::driver();
+$s->start();
+$s->put(Illuminate\Support\Facades\Auth::guard('web')->getName(), $u->id);
+$s->put('_token', Illuminate\Support\Str::random(40));
+$s->save();
+$req = Illuminate\Http\Request::create('http://localhost/admin', 'GET', [], ['pelican_session' => encrypt($s->getId())]);
+$resp = app(Illuminate\Contracts\Http\Kernel::class)->handle($req);
+$body = (string) $resp->getContent();
+$ok = $resp->getStatusCode() === 200 && str_contains($body, '/admin/roles') && str_contains($body, '/admin/users');
+echo ($ok ? "NAV_PROBE_OK\n" : "NAV_PROBE_FAIL:status=" . $resp->getStatusCode() . "\n");
+PHPEOF
+) || die "post-seed nav probe failed to run: ${probe_out}"
+  echo "$probe_out" | grep -q 'NAV_PROBE_OK' || die "post-seed nav probe failed (admin sidebar not populated): ${probe_out}"
+  log "nav probe passed"
 }
 
 seed_counts() {
